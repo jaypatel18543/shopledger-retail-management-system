@@ -1,6 +1,6 @@
 # ShopLedger — Retail Management System
 
-**[Live demo](https://shopledger-retail-desk.convivialmangrove16.chatgpt.site)** · **Node.js 20+** · **49 automated tests**
+**[Live demo](https://jaypatel18543.github.io/shopledger-retail-management-system/)** · **Node.js 20+** · **49 automated tests**
 
 Originally a modernization exercise from the GeeksforGeeks × OpenAI Build with Codex workshop, with a subsequent AI-assisted portfolio overhaul. The repository contains the revised, sanitized v1.0 implementation, not the original starter archive.
 
@@ -33,7 +33,7 @@ Visit http://127.0.0.1:3000 . The demo uses a local JSON file initialized with s
 npm run build:demo
 ```
 
-Deploy the generated `dist/` directory to any static host. It uses the same shared calculation/validation engine as the server, with browser-local storage instead of a database. Each browser has independent sample records. Reset demo restores the synthetic seed. It has no actual server authorization or shared persistent storage, and must **never be used with real business information**.
+The public demo is hosted on GitHub Pages from the `gh-pages` branch. Deploy the generated `dist/` directory to any static host. It uses the same shared calculation/validation engine as the server, with browser-local storage instead of a database. Each browser has independent sample records. Reset demo restores the synthetic seed. It has no actual server authorization or shared persistent storage, and must **never be used with real business information**.
 
 ## Private server mode
 1. Copy `data/seed.json` (or a verified copy of your own compatible original data) outside the public project directory to a private writable path. Never commit live data.
