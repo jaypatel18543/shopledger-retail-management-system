@@ -44,7 +44,7 @@ document.addEventListener('click',e=>{
   e.preventDefault();
   const result=api.handle('GET',new URL(link.href),{},storage);
   if(result.status!==200)return;
-  const html=result.data.replace('/js/invoice-print.js',location.origin+'/js/invoice-print.js');
+  const html=result.data.replace('/js/invoice-print.js',new URL('js/invoice-print.js',document.baseURI).href);
   const url=URL.createObjectURL(new Blob([html],{type:'text/html'}));
   window.open(url,'_blank','noopener,noreferrer');
   setTimeout(()=>URL.revokeObjectURL(url),60000);
