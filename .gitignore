@@ -1,0 +1,9 @@
+node_modules/
+.DS_Store
+*.bak
+data/*.tmp.json
+data/runtime.json
+data/*.tmp
+.env
+*.log
+dist/

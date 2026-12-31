@@ -1,0 +1,613 @@
+var allProducts = [];
+var cartQuantities = {}; // productId -> qty
+var activeCategory = 'all';
+var customersList = [];
+
+function esc(value) {
+  return String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+let requestVersion=0, orderQueryVersion=0;
+async function request(method,url,data) {
+  try {
+    if(window.ShopLedgerDemo) return await window.ShopLedgerDemo.request(method,url,data);
+    const r=await fetch(url,{method,headers:method==='POST'?{'Content-Type':'application/json','X-ShopLedger-Request':'1'}:{},body:method==='POST'?JSON.stringify(data):undefined});
+    let result;
+    try { result=await r.json(); } catch { result={error:'Unexpected server response'}; }
+    return {status:r.status,data:result};
+  } catch { return {status:0,data:{error:'Connection failed. Check your connection and retry.'}}; }
+}
+function get(url,cb){request('GET',url).then(r=>{
+  if(r.status>=200&&r.status<300){document.getElementById('connection-status').hidden=true; cb(r.data,r.status);}
+  else {const el=document.getElementById('connection-status');el.textContent=r.data?.error||'Connection failed';el.hidden=false;cb(null,r.status);}
+});}
+function post(url,data,cb){request('POST',url,data).then(r=>cb(r.status,r.data));}
+
+function fmtMoney(n) {
+  var val = Number(n || 0);
+  return '₹' + val.toLocaleString('en-IN',{minimumFractionDigits:2,maximumFractionDigits:2});
+}
+
+function loadDashboardSummary() {
+  get('/api/reports/dashboard', function (data) {
+    if (!data || !data.summary) return;
+    var s = data.summary;
+    if(data.shop){document.getElementById('shop-subtitle').textContent=data.shop.name;document.getElementById('shop-gstin').textContent=data.shop.gstin;}
+
+    document.getElementById('kpi-revenue').textContent = fmtMoney(s.grossRevenue);
+    document.getElementById('kpi-tax').textContent =
+      'GST recorded: ' + fmtMoney(s.totalTaxCollected) + ' · Discounts: ' + fmtMoney(s.totalDiscountGiven);
+
+    document.getElementById('kpi-orders').textContent = s.totalOrders + ' Orders';
+    document.getElementById('kpi-orders-sub').textContent =
+      s.activeOrdersCount + ' active · ' + s.pendingCount + ' pending · ' + s.cancelledCount + ' cancelled';
+
+    document.getElementById('kpi-khata').textContent = fmtMoney(s.totalKhataReceivable);
+
+    var inv = s.inventory || {};
+    document.getElementById('kpi-stock').textContent = (inv.totalSkus || 0) + ' SKUs';
+    document.getElementById('kpi-stock-sub').textContent =
+      (inv.outOfStockCount || 0) + ' out of stock · ' + (inv.lowStockCount || 0) + ' low stock';
+
+    document.getElementById('badge-orders').textContent = s.totalOrders;
+
+    var alertBtn = document.getElementById('recon-alert-btn');
+    var alertText = document.getElementById('recon-alert-text');
+    var badgeAudit = document.getElementById('badge-audit');
+
+    if (s.reconciliationMismatchCount > 0) {
+      alertBtn.className = 'alert-chip';
+      alertText.textContent = s.reconciliationMismatchCount + ' Invoice GST Mismatches (Δ ' + fmtMoney(s.reconciliationTotalDelta) + ')';
+      badgeAudit.className = 'tab-badge warn';
+      badgeAudit.textContent = s.reconciliationMismatchCount;
+    } else {
+      alertBtn.className = 'alert-chip ok';
+      alertText.textContent = 'Invoices & Ledger Balanced';
+      badgeAudit.className = 'tab-badge ok';
+      badgeAudit.textContent = 'OK';
+    }
+  });
+}
+
+function renderCatalogTable() {
+  var search = (document.getElementById('pos-search').value || '').toLowerCase().trim();
+  var html = '';
+
+  for (var i = 0; i < allProducts.length; i++) {
+    var p = allProducts[i];
+    if (activeCategory !== 'all' && p.category !== activeCategory) continue;
+    if (search) {
+      var match = p.name.toLowerCase().indexOf(search) !== -1 ||
+        p.sku.toLowerCase().indexOf(search) !== -1 ||
+        String(p.hsn).indexOf(search) !== -1;
+      if (!match) continue;
+    }
+
+    var sellable = p.sellable != null ? p.sellable : p.stock;
+    var stockBadge = '';
+    if (sellable <= 0) {
+      stockBadge = '<span class="stock-pill out">Out of Stock (0)</span>';
+    } else if (sellable <= p.reorderLevel) {
+      stockBadge = '<span class="stock-pill low">' + Number(sellable) + ' Left (Low)</span>';
+    } else {
+      stockBadge = '<span class="stock-pill in">' + Number(sellable) + ' Available</span>';
+    }
+
+    var reservedNote = p.reserved ? '<div class="prod-cat">Physical: ' + Number(p.stock) + ' · Reserved: ' + Number(p.reserved) + '</div>' : '';
+    var curQty = cartQuantities[p.id] || 0;
+
+    html += '<tr>' +
+      '<td><div><span class="sku-code">' + esc(p.sku) + '</span><span class="prod-name">' + esc(p.name) + '</span></div>' +
+      '<div class="prod-cat">' + esc(p.category) + ' · per ' + esc((p.unit || 'unit')) + '</div></td>' +
+      '<td><span class="hsn-badge">HSN ' + esc(p.hsn) + '</span><span class="gst-badge">' + Number(p.gstPercent) + '% GST</span></td>' +
+      '<td class="r"><strong>' + fmtMoney(p.price) + '</strong></td>' +
+      '<td class="r">' + stockBadge + reservedNote + '</td>' +
+      '<td class="c">' +
+      '<div class="qty-stepper">' +
+      '<button type="button" class="qty-btn" data-step="-1" data-product="' + Number(p.id) + '" aria-label="Decrease quantity">-</button>' +
+      '<input type="number" min="0" value="' + Number(curQty) + '" id="qty-' + Number(p.id) + '" data-qty="' + Number(p.id) + '" aria-label="Quantity for ' + esc(p.name) + '" max="' + Number(sellable) + '">' +
+      '<button type="button" class="qty-btn" data-step="1" data-product="' + Number(p.id) + '" aria-label="Increase quantity">+</button>' +
+      '</div>' +
+      '</td>' +
+      '</tr>';
+  }
+
+  if (!html) {
+    html = '<tr><td colspan="5" class="c" style="padding:24px;color:#64748b">No products match the current filter.</td></tr>';
+  }
+
+  document.querySelector('#products tbody').innerHTML = html;
+}
+
+window.stepQty = function (productId, delta) {
+  var current = parseInt(cartQuantities[productId] || 0, 10);
+  var product=allProducts.find(p=>p.id===productId);
+  var next = Math.min(product?.sellable ?? 0,Math.max(0, current + delta));
+  cartQuantities[productId] = next;
+  var input = document.getElementById('qty-' + productId);
+  if (input) input.value = next;
+  updateCartPreview();
+};
+
+window.onQtyInput = function (productId, rawVal) {
+  var val = parseInt(rawVal, 10);
+  if (isNaN(val) || val < 0) val = 0;
+  const p=allProducts.find(p=>p.id===productId);val=Math.min(val,p?.sellable??0);
+  const input=document.getElementById('qty-'+productId);if(input) input.value=val;
+  cartQuantities[productId] = val;
+  updateCartPreview();
+};
+
+function getSelectedCartItems() {
+  var items = [];
+  for (var i = 0; i < allProducts.length; i++) {
+    var p = allProducts[i];
+    var q = parseInt(cartQuantities[p.id] || 0, 10);
+    if (q > 0) {
+      items.push({
+        id: p.id,
+        name: p.name,
+        price: p.price,
+        qty: q
+      });
+    }
+  }
+  return items;
+}
+
+function updateCartPreview() {
+  const version=++requestVersion;
+  var items = getSelectedCartItems();
+  var countEl = document.getElementById('cart-count');
+  var listEl = document.getElementById('cart-items-list');
+  var feedbackEl = document.getElementById('coupon-feedback');
+  var couponCode = document.getElementById('coupon').value;
+
+  var totalUnits = 0;
+  for (var i = 0; i < items.length; i++) {
+    totalUnits += items[i].qty;
+  }
+  countEl.textContent = items.length + (items.length===1?' SKU, ':' SKUs, ') + totalUnits + (totalUnits===1?' unit':' units');
+
+  document.getElementById('place').disabled=true;
+  if (!items.length) {
+    listEl.className = 'cart-items-empty';
+    listEl.innerHTML = 'No items selected yet. Adjust quantities in the catalog table.';
+    document.getElementById('preview-subtotal').textContent = '₹0.00';
+    document.getElementById('preview-discount').textContent = '-₹0.00';
+    document.getElementById('preview-tax').textContent = '₹0.00';
+    document.getElementById('preview-total').textContent = '₹0.00';
+    feedbackEl.textContent = '';
+    return;
+  }
+
+  var miniHtml = '';
+  for (var j = 0; j < items.length; j++) {
+    var it = items[j];
+    miniHtml += '<div class="cart-mini-item">' +
+      '<span>' + esc(it.name) + ' &times; ' + Number(it.qty) + '</span>' +
+      '<strong>' + fmtMoney(it.price * it.qty) + '</strong>' +
+      '</div>';
+  }
+  listEl.className = '';
+  listEl.innerHTML = miniHtml;
+
+  post('/api/pricing/preview', { items: items, coupon: couponCode }, function (status, res) {
+    if(version!==requestVersion)return;
+    if (!res || !res.totals) { ['subtotal','discount','tax','total'].forEach(k=>document.getElementById('preview-'+k).textContent='—');feedbackEl.className='field-hint err';feedbackEl.textContent=res?.error||'Could not calculate totals';return;}
+    document.getElementById('place').disabled=!res.couponStatus?.valid||placingOrder;
+    var t = res.totals;
+    document.getElementById('preview-subtotal').textContent = fmtMoney(t.subtotal);
+    document.getElementById('preview-discount').textContent = '-' + fmtMoney(t.discount);
+    document.getElementById('preview-tax').textContent = fmtMoney(t.tax);
+    document.getElementById('preview-total').textContent = fmtMoney(t.total);
+
+    if (couponCode && res.couponStatus) {
+      if (res.couponStatus.valid) {
+        feedbackEl.className = 'field-hint ok';
+        feedbackEl.textContent = 'Promo applied: saved ' + fmtMoney(t.discount);
+      } else {
+        feedbackEl.className = 'field-hint err';
+        feedbackEl.textContent = res.couponStatus.error;
+      }
+    } else {
+      feedbackEl.textContent = '';
+    }
+  });
+}
+
+function loadProducts() {
+  get('/api/products', function (data) {
+    if (!data) return;
+    allProducts = data;
+    allProducts.forEach(p=>{if(cartQuantities[p.id]>p.sellable)cartQuantities[p.id]=p.sellable;});
+    renderCatalogTable();
+    renderInventoryAuditTable();
+    updateCartPreview();
+  });
+}
+
+function loadCustomersDropdown() {
+  get('/api/customers', function (data) {
+    if (!data || !data.customers) return;
+    customersList = data.customers;
+
+    var posSelect = document.getElementById('customer-select');
+    var settleSelect = document.getElementById('settle-customer');
+
+    var posOpts = '<option value="">-- Walk-in / Custom Name --</option>';
+    var settleOpts = '';
+
+    for (var i = 0; i < customersList.length; i++) {
+      var c = customersList[i];
+      posOpts += '<option value="' + Number(c.id) + '">' + esc(c.name) + ' (' + esc(c.type) + ' · Due: ' + fmtMoney(c.balance) + ')</option>';
+      settleOpts += '<option value="' + Number(c.id) + '">' + esc(c.name) + ' (Due: ' + fmtMoney(c.balance) + ')</option>';
+    }
+
+    const posValue=posSelect.value,settleValue=settleSelect.value;
+    posSelect.innerHTML = posOpts; settleSelect.innerHTML = settleOpts;
+    if([...posSelect.options].some(o=>o.value===posValue))posSelect.value=posValue;
+    if([...settleSelect.options].some(o=>o.value===settleValue))settleSelect.value=settleValue;
+    posSelect.onchange?.();
+
+    renderKhataTable(data.customers, data.settlements || []);
+  });
+}
+
+function loadOrders() {
+  const queryVersion=++orderQueryVersion;
+  var search = document.getElementById('orders-search').value || '';
+  var status = document.getElementById('orders-status').value || 'all';
+  var from = document.getElementById('orders-from').value || '';
+  var to = document.getElementById('orders-to').value || '';
+
+  var qs = '?status=' + encodeURIComponent(status) +
+    '&search=' + encodeURIComponent(search) +
+    '&from=' + encodeURIComponent(from) +
+    '&to=' + encodeURIComponent(to);
+
+  get('/api/orders' + qs, function (data) {
+    if (!data || queryVersion!==orderQueryVersion) return;
+    var html = '';
+    for (var i = 0; i < data.length; i++) {
+      var o = data[i];
+      var itemSummary = (o.items || []).map(function (it) {
+        return it.name + ' (' + Number(it.qty) + ')';
+      }).join(', ');
+
+      var st = ['completed','pending','cancelled'].includes(o.status) ? o.status : 'completed';
+      var completeBtn = st === 'pending' ? ' <button type="button" class="btn btn-secondary btn-sm" data-complete="' + Number(o.id) + '">Complete</button>' : '';
+      var cancelBtn = st !== 'cancelled'
+        ? ' <button type="button" class="btn btn-danger-outline" data-cancel="' + Number(o.id) + '">Cancel</button>'
+        : '';
+
+      html += '<tr>' +
+        '<td><strong>#' + Number(o.id) + '</strong></td>' +
+        '<td>' + esc(o.date) + '</td>' +
+        '<td><strong>' + esc((o.customer || 'Walk-in')) + '</strong></td>' +
+        '<td style="max-width:260px;font-size:12px;color:#475569">' + esc(itemSummary) + '</td>' +
+        '<td><span class="sku-code">' + esc((o.paymentMode || 'cash').toUpperCase()) + '</span></td>' +
+        '<td>' + (o.coupon ? '<span class="gst-badge">' + esc(o.coupon) + '</span>' : '<span style="color:#94a3b8">-</span>') + '</td>' +
+        '<td class="r">' + fmtMoney(o.subtotal) + '</td>' +
+        '<td class="r" style="color:#15803d">' + (o.discount ? '-' + fmtMoney(o.discount) : '₹0.00') + '</td>' +
+        '<td class="r">' + fmtMoney(o.tax) + '</td>' +
+        '<td class="r"><strong>' + fmtMoney(o.total) + '</strong></td>' +
+        '<td><span class="status-pill ' + esc(st) + '">' + esc(st) + '</span></td>' +
+        '<td class="r" style="white-space:nowrap">' +
+        '<a class="btn-link" href="/orders/' + Number(o.id) + '/invoice" target="_blank" rel="noopener noreferrer">Invoice &nearr;</a>' +
+        completeBtn + cancelBtn +
+        '</td>' +
+        '</tr>';
+    }
+
+    if (!html) {
+      html = '<tr><td colspan="12" class="c" style="padding:24px;color:#64748b">No orders match the selected criteria.</td></tr>';
+    }
+
+    document.querySelector('#orders tbody').innerHTML = html;
+  });
+}
+
+window.cancelOrder = function (orderId) {
+  if(!confirm('Cancel this order and restore its stock?'))return;
+  var msgEl = document.getElementById('orders-action-msg');
+  post('/api/orders/' + orderId + '/cancel', { reason: 'Cancelled from Order Register' }, function (status, res) {
+    if (status === 200) {
+      msgEl.className = 'ok';
+      msgEl.textContent = 'Order #' + orderId + ' has been marked as cancelled and its physical stock has been restored.';
+      loadOrders();
+      loadProducts();
+      loadCustomersDropdown();
+      loadDashboardSummary();loadGstReconciliation();
+    } else {
+      msgEl.className = 'err';
+      msgEl.textContent = (res && res.error) ? res.error : 'Failed to cancel order';
+    }
+  });
+};
+
+function renderKhataTable(customers, settlements) {
+  var html = '';
+  for (var i = 0; i < customers.length; i++) {
+    var c = customers[i];
+    var balColor = c.balance > 0 ? '#b91c1c' : '#15803d';
+    html += '<tr>' +
+      '<td><strong>' + esc(c.name) + '</strong><div class="prod-cat">' + esc(c.phone) + '</div></td>' +
+      '<td><span class="sku-code">' + esc(c.type) + '</span>' +
+      (c.gstin ? '<div class="prod-cat">' + esc(c.gstin) + '</div>' : '') + '</td>' +
+      '<td class="r">' + fmtMoney(c.creditLimit) + '</td>' +
+      '<td class="r">' + fmtMoney(c.openingBalance) + '</td>' +
+      '<td class="r">' + fmtMoney(c.totalBilled) + '</td>' +
+      '<td class="r">' + fmtMoney(c.totalSettled) + '</td>' +
+      '<td class="r"><strong style="color:' + balColor + '">' + fmtMoney(c.balance) + '</strong></td>' +
+      '<td class="r"><button type="button" class="btn btn-ghost btn-sm" data-settle="' + Number(c.id) + '">Settle</button></td>' +
+      '</tr>';
+  }
+  document.querySelector('#customers-table tbody').innerHTML = html;
+
+  var feedHtml = '';
+  for (var j = 0; j < settlements.length; j++) {
+    var s = settlements[j];
+    feedHtml += '<div class="settlement-card">' +
+      '<div class="settlement-card-top"><span>' + esc(s.customerName) + '</span><span style="color:#15803d">+' + fmtMoney(s.amount) + '</span></div>' +
+      '<div class="settlement-card-sub">' + esc(s.date) + ' · ' + esc(String(s.mode).toUpperCase()) + ' · ' + esc((s.note || '')) + '</div>' +
+      '</div>';
+  }
+  document.getElementById('settlements-list').innerHTML = feedHtml || '<div class="prod-cat">No settlements logged yet.</div>';
+}
+
+window.prefillSettlement = function (customerId) {
+  document.getElementById('settle-customer').value = String(customerId);
+  document.getElementById('settle-amount').focus();
+};
+
+function renderInventoryAuditTable() {
+  var html = '';
+  for (var i = 0; i < allProducts.length; i++) {
+    var p = allProducts[i];
+    var sellable = p.sellable != null ? p.sellable : p.stock;
+    var health = '<span class="stock-pill in">Healthy</span>';
+    if (sellable === 0) {
+      health = '<span class="stock-pill out">Depleted</span>';
+    } else if (sellable <= 2) {
+      health = '<span class="stock-pill low">Critical (1-2 Left)</span>';
+    } else if (sellable <= p.reorderLevel) {
+      health = '<span class="stock-pill low">Below Reorder (' + Number(p.reorderLevel) + ')</span>';
+    }
+
+    html += '<tr>' +
+      '<td><span class="sku-code">' + esc(p.sku) + '</span></td>' +
+      '<td><strong>' + esc(p.name) + '</strong></td>' +
+      '<td>' + esc(p.category) + '</td>' +
+      '<td><span class="hsn-badge">' + esc(p.hsn) + '</span></td>' +
+      '<td class="r">' + Number(p.gstPercent) + '%</td>' +
+      '<td class="r">' + fmtMoney(p.price) + '</td>' +
+      '<td class="r">' + Number(p.stock) + '</td>' +
+      '<td class="r">' + (p.reserved || 0) + '</td>' +
+      '<td class="r"><strong>' + Number(sellable) + '</strong></td>' +
+      '<td>' + health + '</td>' +
+      '</tr>';
+  }
+  document.querySelector('#inventory-audit-table tbody').innerHTML = html;
+}
+
+function loadGstReconciliation() {
+  get('/api/reports/gst-reconciliation', function (data) {
+    if (!data || !data.rows) return;
+    var pill = document.getElementById('recon-summary-pill');
+    if (data.mismatchCount > 0) {
+      pill.className = 'status-pill cancelled';
+      pill.textContent = data.mismatchCount + ' of ' + data.totalChecked + ' Orders Mismatched (Δ ' + fmtMoney(data.totalDelta) + ')';
+    } else {
+      pill.className = 'status-pill completed';
+      pill.textContent = 'All ' + data.totalChecked + ' Active Invoices Balanced';
+    }
+
+    var html = '';
+    for (var i = 0; i < data.rows.length; i++) {
+      var r = data.rows[i];
+      var badge = r.matched
+        ? '<span class="status-pill completed">Matched</span>'
+        : '<span class="status-pill cancelled">Mismatch</span>';
+
+      var deltaStr = (r.delta > 0 ? '+' : '') + fmtMoney(r.delta);
+      var deltaStyle = r.matched ? 'color:#15803d' : 'color:#b91c1c;font-weight:700';
+
+      html += '<tr>' +
+        '<td><a class="btn-link" href="/orders/' + Number(r.orderId) + '/invoice" target="_blank" rel="noopener noreferrer">#' + Number(r.orderId) + ' &nearr;</a></td>' +
+        '<td>' + esc(r.date) + '</td>' +
+        '<td>' + esc(r.customer) + '</td>' +
+        '<td>' + (r.coupon ? '<span class="gst-badge">' + esc(r.coupon) + '</span>' : '-') + '</td>' +
+        '<td class="r">' + fmtMoney(r.ledgerSubtotal) + '</td>' +
+        '<td class="r">-' + fmtMoney(r.ledgerDiscount) + '</td>' +
+        '<td class="r">' + fmtMoney(r.ledgerTax) + '</td>' +
+        '<td class="r"><strong>' + fmtMoney(r.ledgerTotal) + '</strong></td>' +
+        '<td class="r">-' + fmtMoney(r.invoiceDiscount) + '</td>' +
+        '<td class="r">' + fmtMoney(r.invoiceTax) + '</td>' +
+        '<td class="r"><strong>' + fmtMoney(r.invoiceTotal) + '</strong></td>' +
+        '<td class="r" style="' + deltaStyle + '">' + deltaStr + '</td>' +
+        '<td>' + badge + '</td>' +
+        '</tr>';
+    }
+    document.querySelector('#recon-table tbody').innerHTML = html;
+  });
+}
+
+function showTab(which) {
+  var tabs = ['new', 'orders', 'khata', 'audit'];
+  for (var i = 0; i < tabs.length; i++) {
+    var t = tabs[i];
+    document.getElementById('view-' + t).style.display = (t === which) ? '' : 'none';
+    const link=document.getElementById('tab-'+t); link.className=(t===which)?'tab-link active':'tab-link';
+    if(t===which)link.setAttribute('aria-current','page');else link.removeAttribute('aria-current');
+  }
+  if (which === 'orders') loadOrders();
+  if (which === 'khata') loadCustomersDropdown();
+  if (which === 'audit') {
+    loadGstReconciliation();
+    renderInventoryAuditTable();
+  }
+}
+
+// Delegated event listeners keep dynamic markup free of inline scripts.
+document.addEventListener('click',function(e){
+  const button=e.target.closest('button[data-step],button[data-cancel],button[data-settle],button[data-complete]');
+  if(!button)return;
+  if(button.dataset.step){stepQty(Number(button.dataset.product),Number(button.dataset.step));return;}
+  if(button.dataset.settle){prefillSettlement(Number(button.dataset.settle));return;}
+  if(button.dataset.cancel){cancelOrder(Number(button.dataset.cancel));return;}
+  if(button.dataset.complete){
+    button.disabled=true;
+    post('/api/orders/'+Number(button.dataset.complete)+'/complete',{},(status,result)=>{
+      button.disabled=false;
+      const el=document.getElementById('orders-action-msg');el.className=status===200?'ok':'err';
+      el.textContent=status===200?'Order completed.':result.error||'Could not complete order';
+      if(status===200){loadOrders();loadDashboardSummary();}
+    });
+  }
+});
+document.addEventListener('change',e=>{if(e.target.matches('input[data-qty]'))onQtyInput(Number(e.target.dataset.qty),e.target.value);});
+let placingOrder=false, settling=false;
+// Event bindings
+document.getElementById('tab-new').onclick = function () { showTab('new'); return false; };
+document.getElementById('tab-orders').onclick = function () { showTab('orders'); return false; };
+document.getElementById('tab-khata').onclick = function () { showTab('khata'); return false; };
+document.getElementById('tab-audit').onclick = function () { showTab('audit'); return false; };
+document.getElementById('recon-alert-btn').onclick = function () { showTab('audit'); };
+
+document.getElementById('pos-search').oninput = function () {
+  renderCatalogTable();
+};
+
+var catButtons = document.querySelectorAll('#pos-categories .cat-pill');
+for (var cIdx = 0; cIdx < catButtons.length; cIdx++) {
+  catButtons[cIdx].onclick = function () {
+    activeCategory = this.getAttribute('data-cat');
+    for (var j = 0; j < catButtons.length; j++) {
+      catButtons[j].className = 'cat-pill';
+    }
+    this.className = 'cat-pill active';
+    renderCatalogTable();
+  };
+}
+
+var promoChips = document.querySelectorAll('#promo-chips .promo-chip');
+for (var pIdx = 0; pIdx < promoChips.length; pIdx++) {
+  promoChips[pIdx].onclick = function () {
+    document.getElementById('coupon').value = this.getAttribute('data-code');
+    updateCartPreview();
+  };
+}
+
+document.getElementById('coupon').oninput = function () {
+  updateCartPreview();
+};
+
+document.getElementById('customer-select').onchange = function () {
+  var val = this.value;
+  var walkinGroup = document.getElementById('walkin-name-group');
+  if (val) {
+    walkinGroup.style.display = 'none';
+  } else {
+    walkinGroup.style.display = '';
+  }
+};
+
+document.getElementById('clear-cart').onclick = function () {
+  cartQuantities = {};
+  document.getElementById('coupon').value = '';
+  document.getElementById('customer').value = '';
+  document.getElementById('customer-select').value = '';
+  document.getElementById('walkin-name-group').style.display = '';
+  document.getElementById('msg').className = '';
+  document.getElementById('msg').innerHTML = '';
+  renderCatalogTable();
+  updateCartPreview();
+};
+
+document.getElementById('place').onclick = function () {
+  if(placingOrder)return;
+  var items = getSelectedCartItems();
+  var msg = document.getElementById('msg');
+  if (!items.length) {
+    msg.className = 'err';
+    msg.innerHTML = 'Pick at least one item from the catalog';
+    return;
+  }
+
+  var selectedCustId = document.getElementById('customer-select').value;
+  var payload = {
+    items: items,
+    customerId: selectedCustId ? Number(selectedCustId) : null,
+    customer: document.getElementById('customer').value,
+    paymentMode: document.getElementById('payment-mode').value,
+    status: document.getElementById('order-status').value,
+    coupon: document.getElementById('coupon').value
+  };
+
+  placingOrder=true;document.getElementById('place').disabled=true;
+  post('/api/orders', payload, function (status, res) {
+    placingOrder=false;document.getElementById('place').disabled=false;
+    if (status === 201) {
+      cartQuantities = {};
+      msg.className = 'ok';
+      msg.innerHTML = '<strong>Order #' + Number(res.id) + ' placed!</strong> Ledger Total: ' + fmtMoney(res.total) +
+        ' &middot; <a href="/orders/' + Number(res.id) + '/invoice" target="_blank" rel="noopener noreferrer">Open GST Invoice &nearr;</a>';
+      loadProducts();
+      updateCartPreview();
+      loadDashboardSummary();
+      loadCustomersDropdown();loadGstReconciliation();
+    } else {
+      msg.className = 'err';
+      msg.textContent = (res && res.error) ? res.error : 'Order failed';
+    }
+  });
+};
+
+document.getElementById('btn-filter-orders').onclick = function () {
+  loadOrders();
+};
+
+document.getElementById('btn-reset-orders').onclick = function () {
+  document.getElementById('orders-search').value = '';
+  document.getElementById('orders-status').value = 'all';
+  document.getElementById('orders-from').value = '';
+  document.getElementById('orders-to').value = '';
+  loadOrders();
+};
+
+document.getElementById('btn-record-settlement').onclick = function () {
+  if(settling)return;
+  var custId = document.getElementById('settle-customer').value;
+  var amount = document.getElementById('settle-amount').value; // string from input
+  var mode = document.getElementById('settle-mode').value;
+  var note = document.getElementById('settle-note').value;
+  var khataMsg = document.getElementById('khata-msg');
+
+  settling=true;document.getElementById('btn-record-settlement').disabled=true;
+  post('/api/customers/' + custId + '/settle', {
+    amount: amount,
+    mode: mode,
+    note: note
+  }, function (status, res) {
+    settling=false;document.getElementById('btn-record-settlement').disabled=false;
+    if (status === 201) {
+      khataMsg.className = 'ok';
+      khataMsg.textContent = 'Recorded settlement for ' + res.customer.name + '. Updated balance: ' + fmtMoney(res.customer.balance);
+      document.getElementById('settle-amount').value = '';
+      document.getElementById('settle-note').value = '';
+      loadCustomersDropdown();
+      loadDashboardSummary();
+    } else {
+      khataMsg.className = 'err';
+      khataMsg.textContent = (res && res.error) ? res.error : 'Failed to record settlement';
+    }
+  });
+};
+
+// Initial boot
+showTab('new');
+updateCartPreview();
+loadProducts();
+loadCustomersDropdown();
+loadDashboardSummary();
+loadGstReconciliation();
